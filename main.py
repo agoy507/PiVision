@@ -9,6 +9,7 @@ Aplikasi GUI Machine Vision Industri 100% Offline lintas OS:
 
 from __future__ import annotations
 
+import argparse
 import sys
 import time
 from pathlib import Path
@@ -36,6 +37,7 @@ from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
     QDoubleSpinBox,
+    QFileDialog,
     QFormLayout,
     QFrame,
     QGridLayout,
@@ -256,6 +258,15 @@ class VideoCanvasWidget(QWidget):
         self._placeholder_text = text
         self.update()
 
+    def clear_frame(self, placeholder_text: Optional[str] = None) -> None:
+        """Menghapus frame terakhir agar layar kembali menampilkan pesan status/placeholder."""
+        self._qimage = None
+        self._frame_size = (0, 0)
+        self._draw_rect = QRect()
+        if placeholder_text is not None:
+            self._placeholder_text = placeholder_text
+        self.update()
+
     def clear_roi(self) -> None:
         self._roi_frame = None
         self._dragging = False
@@ -432,13 +443,15 @@ class VideoCanvasWidget(QWidget):
                 f"{res.score * 100:.1f}% | {res.angle_deg:.1f} deg"
             )
             painter.setFont(QFont("Consolas", 10, QFont.Bold))
-            box_w = min(self._draw_rect.width() - 20, max(280, len(info_text) * 8 + 20))
-            lbl_rect = QRect(
-                max(self._draw_rect.left() + 8, anchor.x()),
-                max(self._draw_rect.top() + 8, anchor.y() - 30),
-                box_w,
-                26,
-            )
+            avail_w = max(80, self._draw_rect.width() - 16)
+            box_w = min(avail_w, max(280, len(info_text) * 8 + 20))
+            min_x = self._draw_rect.left() + 8
+            max_x = max(min_x, self._draw_rect.right() - box_w - 8)
+            lbl_x = max(min_x, min(max_x, anchor.x()))
+            min_y = self._draw_rect.top() + 8
+            max_y = max(min_y, self._draw_rect.bottom() - 26 - 8)
+            lbl_y = max(min_y, min(max_y, anchor.y() - 30))
+            lbl_rect = QRect(lbl_x, lbl_y, box_w, 26)
             painter.fillRect(lbl_rect, QColor(10, 15, 24, 215))
             painter.setPen(color)
             painter.drawRect(lbl_rect)
@@ -538,20 +551,40 @@ class NGImagePreviewDialog(QDialog):
 class VisionMainWindow(QMainWindow):
     """Jendela utama aplikasi Machine Vision Industri lintas OS (Windows & RPi 5)."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        base_dir: Optional[Path] = None,
+        cli_source: Optional[str] = None,
+    ) -> None:
         super().__init__()
         self.setWindowTitle("PiVision RPi5 — Industrial Machine Vision System")
         self.resize(1380, 860)
 
-        self.base_dir = Path(__file__).resolve().parent
+        self.base_dir = (
+            Path(base_dir).resolve()
+            if base_dir is not None
+            else Path(__file__).resolve().parent
+        )
         self.template_manager = TemplateManager(self.base_dir)
         self.cfg = self.template_manager.config
+
+        if cli_source is not None and cli_source.strip():
+            src = cli_source.strip()
+            if src.isdigit():
+                self.cfg.camera_backend = "usb"
+                self.cfg.camera_index = int(src)
+            else:
+                self.cfg.camera_backend = "file"
+                self.cfg.camera_media_path = str(Path(src).expanduser().resolve())
 
         self._mode: str = "RUN"
         self._is_running: bool = False
         self._teach_frozen: bool = False
         self._frozen_frame: Optional[np.ndarray] = None
         self._trigger_pending: bool = False
+        self._trigger_in_flight: bool = False
+        self._inspection_epoch: int = 0
+        self._retiring_workers: List[CameraWorker] = []
         self._last_continuous_log_ts: float = 0.0
 
         self._daily_ok: int = 0
@@ -575,6 +608,7 @@ class VisionMainWindow(QMainWindow):
             width=self.cfg.camera_width,
             height=self.cfg.camera_height,
             fps=self.cfg.camera_fps,
+            media_path=self.cfg.camera_media_path,
         )
         self.camera_worker = CameraWorker(cam_source)
 
@@ -623,12 +657,17 @@ class VisionMainWindow(QMainWindow):
             ("USB #1", "usb:1"),
             ("USB #2", "usb:2"),
             ("PiCamera2 (RPi5)", "picamera2:0"),
+            ("File Video/Gambar...", "file:0"),
         ]
         for label, data in cam_choices:
             self.cmb_camera_source.addItem(label, data)
 
         backend_key = self.cfg.camera_backend.strip().lower()
-        current_cam = f"{backend_key}:{self.cfg.camera_index}"
+        current_cam = (
+            "file:0"
+            if backend_key == "file"
+            else f"{backend_key}:{self.cfg.camera_index}"
+        )
         cam_idx = self.cmb_camera_source.findData(current_cam)
         if cam_idx < 0 and backend_key == "usb":
             self.cmb_camera_source.addItem(
@@ -1138,6 +1177,8 @@ class VisionMainWindow(QMainWindow):
         if mode == self._mode:
             return
         self._mode = mode
+        self._inspection_epoch += 1
+        self._trigger_in_flight = False
         if mode == "TEACH":
             self._set_running(False)
             self._teach_frozen = False
@@ -1182,8 +1223,11 @@ class VisionMainWindow(QMainWindow):
 
     def _set_running(self, running: bool) -> None:
         self._is_running = running
+        self._inspection_epoch += 1
         self._trigger_pending = False
+        self._trigger_in_flight = False
         self._trigger_delay_timer.stop()
+        self.btn_test_gpio.setEnabled(not running)
 
         is_trigger_mode = self.cmb_op_mode.currentIndex() == 0
         self.gpio.set_trigger_enabled(
@@ -1233,17 +1277,24 @@ class VisionMainWindow(QMainWindow):
                         templates=entries,
                         method=self.cmb_method.currentText(),
                         is_trigger_mode=False,
+                        job_epoch=self._inspection_epoch,
                     )
                 )
 
     def _on_camera_status(self, active: bool, info: str) -> None:
         self.lbl_camera_info.setText(f"Kamera: {info}")
-        if not active:
-            self.video_canvas.set_placeholder_text(info)
+        if not active and not (self._mode == "TEACH" and self._teach_frozen):
+            self.video_canvas.clear_frame(info)
 
     def _on_camera_error(self, message: str) -> None:
-        self.video_canvas.set_placeholder_text(message)
+        if not (self._mode == "TEACH" and self._teach_frozen):
+            self.video_canvas.clear_frame(message)
         self.statusBar().showMessage(message, 10000)
+
+    def _cleanup_retired_worker(self, worker: CameraWorker) -> None:
+        if worker in self._retiring_workers:
+            self._retiring_workers.remove(worker)
+        worker.deleteLater()
 
     def _on_reconnect_camera(self) -> None:
         data = self.cmb_camera_source.currentData()
@@ -1256,9 +1307,25 @@ class VisionMainWindow(QMainWindow):
         else:
             backend, idx = "usb", 0
 
+        if backend == "file":
+            start_dir = self.cfg.camera_media_path or str(self.base_dir)
+            chosen_path, _ = QFileDialog.getOpenFileName(
+                self,
+                "Pilih Video atau Gambar Referensi Uji",
+                start_dir,
+                "Media Video/Gambar (*.mp4 *.avi *.mkv *.mov *.png *.jpg *.jpeg *.bmp *.webp);;Semua File (*.*)",
+            )
+            if not chosen_path:
+                return
+            self.cfg.camera_media_path = chosen_path
+
         self.cfg.camera_backend = backend
         self.cfg.camera_index = idx
         self.template_manager.save_config()
+
+        self._teach_frozen = False
+        self._frozen_frame = None
+        self.btn_freeze.setText("FREEZE / CAPTURE FRAME")
 
         old_worker = self.camera_worker
         for sig, slot in (
@@ -1270,12 +1337,18 @@ class VisionMainWindow(QMainWindow):
                 sig.disconnect(slot)
             except (RuntimeError, TypeError):
                 pass
-        old_worker.stop()
-        old_worker.deleteLater()
+        stopped = old_worker.stop(3000)
+        if stopped:
+            old_worker.deleteLater()
+        else:
+            self._retiring_workers.append(old_worker)
+            old_worker.finished.connect(
+                lambda w=old_worker: self._cleanup_retired_worker(w)
+            )
 
         self.lbl_camera_info.setText("Kamera: Menghubungkan ulang...")
         self.lbl_fps.setText("FPS: 0.0")
-        self.video_canvas.set_placeholder_text("Menghubungkan ke kamera...")
+        self.video_canvas.clear_frame("Menghubungkan ke kamera...")
 
         cam_source = create_camera_source(
             backend=self.cfg.camera_backend,
@@ -1283,6 +1356,7 @@ class VisionMainWindow(QMainWindow):
             width=self.cfg.camera_width,
             height=self.cfg.camera_height,
             fps=self.cfg.camera_fps,
+            media_path=self.cfg.camera_media_path,
         )
         self.camera_worker = CameraWorker(cam_source)
         self.camera_worker.frame_ready.connect(self._on_camera_frame)
@@ -1316,6 +1390,7 @@ class VisionMainWindow(QMainWindow):
             or not self._is_running
             or self.cmb_op_mode.currentIndex() != 0
             or self._trigger_pending
+            or self._trigger_in_flight
         ):
             return
         delay_ms = self.spin_trigger_delay.value()
@@ -1339,20 +1414,36 @@ class VisionMainWindow(QMainWindow):
         if not entries:
             self._set_status_banner("STANDBY", "Pilih minimal satu template referensi")
             return
-        self.inspection_worker.submit_job(
+        submitted = self.inspection_worker.submit_job(
             InspectionJob(
                 frame_bgr=frame,
                 templates=entries,
                 method=self.cmb_method.currentText(),
                 is_trigger_mode=True,
+                job_epoch=self._inspection_epoch,
             )
         )
+        if submitted:
+            self._trigger_in_flight = True
+        else:
+            self._trigger_in_flight = False
+            self._set_status_banner(
+                "STANDBY", "Antrian inspeksi penuh — coba picu ulang"
+            )
+            self.video_canvas.set_match_overlay(None, "STANDBY")
 
     def _on_inspection_finished(
         self, result: MatchResult, frame_bgr: np.ndarray, is_trigger_mode: bool
     ) -> None:
         if self._mode != "RUN" or not self._is_running:
             return
+        if result.job_epoch != self._inspection_epoch:
+            return
+        current_is_trigger = self.cmb_op_mode.currentIndex() == 0
+        if is_trigger_mode != current_is_trigger:
+            return
+        if is_trigger_mode:
+            self._trigger_in_flight = False
         detail = (
             f"Template: {result.template_name} | Skor: {result.score * 100:.1f}% "
             f"(Min {result.threshold * 100:.0f}%) | Sudut: {result.angle_deg:.1f}° | "
@@ -1546,7 +1637,13 @@ class VisionMainWindow(QMainWindow):
         ):
             self.template_manager.delete_template(name)
             self.inspection_worker.clear_feature_cache(name)
+            self._inspection_epoch += 1
             self._refresh_template_list()
+            if self._is_running and not self.template_manager.list_templates():
+                self._set_running(False)
+                self.statusBar().showMessage(
+                    "Inspeksi dihentikan karena seluruh template telah dihapus.", 5000
+                )
 
     def _get_active_templates(self):
         if self.chk_auto_match.isChecked():
@@ -1586,9 +1683,13 @@ class VisionMainWindow(QMainWindow):
             self.spin_fine_step.setValue(fine_step)
             self.spin_fine_step.blockSignals(False)
 
-        self.cfg.operation_mode = (
+        prev_op_mode = self.cfg.operation_mode
+        new_op_mode = (
             "trigger" if self.cmb_op_mode.currentIndex() == 0 else "continuous"
         )
+        op_mode_changed = new_op_mode != prev_op_mode
+
+        self.cfg.operation_mode = new_op_mode
         self.cfg.matching_method = self.cmb_method.currentText()
         self.cfg.match_all_templates = self.chk_auto_match.isChecked()
         self.cfg.trigger_delay_ms = self.spin_trigger_delay.value()
@@ -1600,6 +1701,12 @@ class VisionMainWindow(QMainWindow):
         self.inspection_worker.set_angle_steps(coarse_step, fine_step)
         self.template_manager.save_config()
 
+        if op_mode_changed:
+            self._inspection_epoch += 1
+            self._trigger_pending = False
+            self._trigger_in_flight = False
+            self._trigger_delay_timer.stop()
+
         if self._is_running and self._mode == "RUN":
             is_trigger = self.cfg.operation_mode == "trigger"
             self.gpio.set_trigger_enabled(is_trigger)
@@ -1608,11 +1715,23 @@ class VisionMainWindow(QMainWindow):
                 self._set_status_banner(
                     "STANDBY", "Trigger Mode Aktif — Menunggu Sensor / Spasi"
                 )
+                self.video_canvas.set_match_overlay(None, "STANDBY")
 
     def _on_relay_logic_changed(self, idx: int) -> None:
         active_high = idx == 0
-        self.cfg.gpio.active_high = active_high
-        self.gpio.reconfigure_active_high(active_high)
+        try:
+            self.gpio.reconfigure_active_high(active_high)
+        except Exception as exc:
+            self.cmb_relay_logic.blockSignals(True)
+            self.cmb_relay_logic.setCurrentIndex(0 if self.cfg.gpio.active_high else 1)
+            self.cmb_relay_logic.blockSignals(False)
+            QMessageBox.warning(
+                self,
+                "Gagal Mengubah Polaritas GPIO",
+                f"Perubahan polaritas pin GPIO gagal diterapkan:\n{exc}",
+            )
+            return
+        self.cfg.gpio.active_high = self.gpio.config.active_high
         self.template_manager.save_config()
 
     def _on_mute_toggled(self, muted: bool) -> None:
@@ -1769,15 +1888,28 @@ class VisionMainWindow(QMainWindow):
 
         self.gpio.cleanup()
         self.camera_worker.stop()
+        for worker in list(self._retiring_workers):
+            worker.stop(2000)
+        self._retiring_workers.clear()
         self.inspection_worker.stop()
         self.logger_worker.stop()
         event.accept()
 
 
 def main() -> None:
-    app = QApplication(sys.argv)
+    parser = argparse.ArgumentParser(
+        description="PiVision RPi5 — Industrial Offline Machine Vision System"
+    )
+    parser.add_argument(
+        "--source",
+        default=None,
+        help="Opsional: indeks webcam USB (mis. 0) atau path file video/gambar uji offline.",
+    )
+    args, remaining = parser.parse_known_args(sys.argv[1:])
+
+    app = QApplication([sys.argv[0], *remaining])
     app.setStyleSheet(DARK_INDUSTRIAL_QSS)
-    window = VisionMainWindow()
+    window = VisionMainWindow(cli_source=args.source)
     window.show()
     sys.exit(app.exec())
 

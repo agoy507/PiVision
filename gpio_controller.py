@@ -281,29 +281,33 @@ class HardwareGPIOController(BaseGPIOController):
         ):
             Device.pin_factory = LGPIOFactory()
 
-        self._button = Button(
-            self.config.trigger_pin,
-            pull_up=True,
-            bounce_time=self.config.bounce_time_sec,
-        )
-        self._button.when_pressed = self._handle_physical_trigger_pressed
-        self._button.when_released = self._handle_physical_trigger_released
+        try:
+            self._button = Button(
+                self.config.trigger_pin,
+                pull_up=True,
+                bounce_time=self.config.bounce_time_sec,
+            )
+            self._button.when_pressed = self._handle_physical_trigger_pressed
+            self._button.when_released = self._handle_physical_trigger_released
 
-        self._ok_out = OutputDevice(
-            self.config.ok_led_pin,
-            active_high=self.config.active_high,
-            initial_value=False,
-        )
-        self._ng_out = OutputDevice(
-            self.config.ng_led_pin,
-            active_high=self.config.active_high,
-            initial_value=False,
-        )
-        self._buzzer_out = OutputDevice(
-            self.config.buzzer_pin,
-            active_high=self.config.active_high,
-            initial_value=False,
-        )
+            self._ok_out = OutputDevice(
+                self.config.ok_led_pin,
+                active_high=self.config.active_high,
+                initial_value=False,
+            )
+            self._ng_out = OutputDevice(
+                self.config.ng_led_pin,
+                active_high=self.config.active_high,
+                initial_value=False,
+            )
+            self._buzzer_out = OutputDevice(
+                self.config.buzzer_pin,
+                active_high=self.config.active_high,
+                initial_value=False,
+            )
+        except Exception:
+            self._release_devices()
+            raise
 
         relay_mode = "Active-High" if self.config.active_high else "Active-Low"
         self._initial_info = (
@@ -345,10 +349,23 @@ class HardwareGPIOController(BaseGPIOController):
     def reconfigure_active_high(self, active_high: bool) -> None:
         if self.config.active_high == active_high:
             return
-        self.all_off()
-        self._release_devices()
-        self.config.active_high = active_high
-        self._initialize_hardware()
+        prev_active_high = self.config.active_high
+        try:
+            self.all_off()
+            self._release_devices()
+            self.config.active_high = active_high
+            self._initialize_hardware()
+        except Exception as exc:
+            self._log_pin_event(
+                f"Gagal mengubah polaritas GPIO ke {'Active-High' if active_high else 'Active-Low'}: {exc}"
+            )
+            self.config.active_high = prev_active_high
+            try:
+                self._initialize_hardware()
+            except Exception:
+                pass
+            self.gpio_info.emit(f"Gagal mengubah polaritas GPIO: {exc}")
+            raise
 
     def _release_devices(self) -> None:
         for dev in (self._ok_out, self._ng_out, self._buzzer_out):

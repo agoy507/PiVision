@@ -7,6 +7,7 @@ Jalankan secara offline dengan:
 from __future__ import annotations
 
 import csv
+import json
 import os
 import shutil
 import sys
@@ -25,10 +26,15 @@ if str(ROOT_DIR) not in sys.path:
 import cv2  # noqa: E402
 import numpy as np  # noqa: E402
 from PySide6.QtCore import QPoint  # noqa: E402
-from PySide6.QtWidgets import QApplication, QLabel  # noqa: E402
+from PySide6.QtWidgets import QApplication, QLabel, QMessageBox  # noqa: E402
 
 import gpio_controller  # noqa: E402
-from camera_worker import USBCameraSource, create_camera_source  # noqa: E402
+from camera_worker import (  # noqa: E402
+    CameraWorker,
+    MediaFileCameraSource,
+    USBCameraSource,
+    create_camera_source,
+)
 from data_logger import DataLoggerWorker  # noqa: E402
 from gpio_controller import (  # noqa: E402
     HardwareGPIOController,
@@ -104,6 +110,69 @@ class TestTemplateManager(unittest.TestCase):
         tm_reloaded = TemplateManager(self.base_dir)
         self.assertIn("PCB_1", tm_reloaded.templates)
         self.assertAlmostEqual(tm_reloaded.templates["PCB_1"].threshold, 0.93, places=3)
+
+    def test_corrupt_config_does_not_crash_startup(self) -> None:
+        self.tm.config_path.write_text(
+            json.dumps({"app_config": {"camera_index": "bad", "gpio": None}}),
+            encoding="utf-8",
+        )
+        tm_bad = TemplateManager(self.base_dir)
+        self.assertEqual(tm_bad.config.camera_index, 0)
+
+        self.tm.config_path.write_text("[]", encoding="utf-8")
+        tm_list = TemplateManager(self.base_dir)
+        self.assertEqual(tm_list.config.camera_backend, "usb")
+
+    def test_delete_template_blocks_empty_and_traversal_folder(self) -> None:
+        keep_dir = self.tm.templates_dir / "KeepPart"
+        keep_dir.mkdir(parents=True, exist_ok=True)
+        (keep_dir / "ref.png").write_bytes(b"keep")
+        victim_dir = self.tm.templates_dir / "VictimPart"
+        victim_dir.mkdir(parents=True, exist_ok=True)
+        (victim_dir / "ref.png").write_bytes(b"victim")
+
+        self.tm.config_path.write_text(
+            json.dumps(
+                {
+                    "app_config": {},
+                    "templates": [
+                        {
+                            "name": "BadEmpty",
+                            "folder": "",
+                            "image_path": "templates/VictimPart/ref.png",
+                            "threshold": 0.8,
+                            "width": 16,
+                            "height": 16,
+                            "created_at": "",
+                        },
+                        {
+                            "name": "BadTrav",
+                            "folder": "..",
+                            "image_path": "templates/KeepPart/ref.png",
+                            "threshold": 0.8,
+                            "width": 16,
+                            "height": 16,
+                            "created_at": "",
+                        },
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        tm_reloaded = TemplateManager(self.base_dir)
+        self.assertEqual(tm_reloaded.templates["BadEmpty"].folder, "VictimPart")
+        self.assertEqual(tm_reloaded.templates["BadTrav"].folder, "KeepPart")
+
+        # Uji langsung delete_template jika meta.folder di memori dimanipulasi ke "" atau ".."
+        tm_reloaded.templates["BadEmpty"].folder = ""
+        tm_reloaded.delete_template("BadEmpty")
+        self.assertTrue(self.tm.templates_dir.exists())
+        self.assertTrue(keep_dir.exists())
+
+        tm_reloaded.templates["BadTrav"].folder = ".."
+        tm_reloaded.delete_template("BadTrav")
+        self.assertTrue(self.base_dir.exists())
+        self.assertTrue(self.tm.templates_dir.exists())
 
 
 class TestMatcherAndWorker(unittest.TestCase):
@@ -193,6 +262,21 @@ class TestMatcherAndWorker(unittest.TestCase):
         self.assertIsNone(res_off.bbox)
         self.assertIsNone(res_off.polygon)
 
+    def test_flat_uniform_frame_and_template_rejected_as_ng(self) -> None:
+        for val in (0, 128, 255):
+            frame = np.full((200, 200, 3), val, dtype=np.uint8)
+            tpl = TemplateEntry(
+                f"Flat_{val}", 0.80, np.full((60, 60, 3), val, dtype=np.uint8)
+            )
+            r_fix = self.engine.match_single(frame, tpl, METHOD_TEMPLATE_FIXED)
+            r_ma = self.engine.match_single(frame, tpl, METHOD_MULTI_ANGLE)
+            self.assertFalse(r_fix.matched)
+            self.assertEqual(r_fix.score, 0.0)
+            self.assertIsNone(r_fix.bbox)
+            self.assertFalse(r_ma.matched)
+            self.assertEqual(r_ma.score, 0.0)
+            self.assertIsNone(r_ma.bbox)
+
     def test_inspection_worker_submit_and_stop(self) -> None:
         worker = InspectionWorker()
         results = []
@@ -201,6 +285,7 @@ class TestMatcherAndWorker(unittest.TestCase):
 
         frame = np.full((120, 120, 3), 40, dtype=np.uint8)
         cv2.rectangle(frame, (30, 30), (70, 70), (240, 240, 240), -1)
+        cv2.circle(frame, (50, 50), 10, (20, 20, 20), -1)
         tpl = TemplateEntry("Box", 0.80, frame[30:70, 30:70].copy())
 
         # Tunggu sejenak agar thread masuk run()
@@ -296,6 +381,17 @@ class TestDataLogger(unittest.TestCase):
         self.assertFalse(old_dir.exists())
         self.assertTrue(gitkeep.exists())
 
+    def test_ng_overlay_ascii_sanitization(self) -> None:
+        sanitized = DataLoggerWorker._to_ascii_overlay(METHOD_MULTI_ANGLE)
+        self.assertTrue(sanitized.isascii())
+        self.assertIn("0 deg-360 deg", sanitized)
+        frame = np.zeros((100, 500, 3), dtype=np.uint8)
+        res = MatchResult(
+            False, "NG", "PartA", METHOD_MULTI_ANGLE, 0.5, 0.8, None, None, 10.0, 45.0
+        )
+        out = DataLoggerWorker._draw_ng_overlay(frame, res, "2026-01-01 00:00:00")
+        self.assertEqual(out.shape, frame.shape)
+
 
 class TestGPIOAndCamera(unittest.TestCase):
     def test_mock_gpio_lifecycle_and_cleanup(self) -> None:
@@ -346,29 +442,72 @@ class TestGPIOAndCamera(unittest.TestCase):
         src = create_camera_source("usb", device_index=99)
         self.assertIsInstance(src, USBCameraSource)
 
+    def test_hardware_gpio_partial_init_failure_releases_opened_pins(self) -> None:
+        fake_device = MagicMock()
+        fake_device.pin_factory = None
+        fake_factory_cls = MagicMock(return_value=MagicMock())
+        fake_btn = MagicMock()
+        fake_out1 = MagicMock()
+        fake_button_cls = MagicMock(return_value=fake_btn)
+        fake_output_cls = MagicMock(
+            side_effect=[fake_out1, RuntimeError("pin busy")]
+        )
+
+        with (
+            patch.object(gpio_controller, "_GPIOZERO_AVAILABLE", True),
+            patch.object(gpio_controller, "Device", fake_device),
+            patch.object(gpio_controller, "LGPIOFactory", fake_factory_cls),
+            patch.object(gpio_controller, "Button", fake_button_cls),
+            patch.object(gpio_controller, "OutputDevice", fake_output_cls),
+        ):
+            with self.assertRaises(RuntimeError):
+                HardwareGPIOController(GPIOConfig())
+
+        fake_btn.close.assert_called_once()
+        fake_out1.close.assert_called_once()
+
+    def test_media_file_camera_source_and_stop_before_run(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            img_path = Path(td) / "sample_part.png"
+            sample = np.full((120, 160, 3), 90, dtype=np.uint8)
+            cv2.rectangle(sample, (30, 30), (130, 90), (20, 220, 20), -1)
+            ok, encoded = cv2.imencode(".png", sample)
+            self.assertTrue(ok)
+            img_path.write_bytes(encoded.tobytes())
+
+            src = create_camera_source("file", media_path=str(img_path))
+            self.assertIsInstance(src, MediaFileCameraSource)
+            opened, info = src.open()
+            self.assertTrue(opened, info)
+            ok_read, frame = src.read()
+            self.assertTrue(ok_read)
+            self.assertIsNotNone(frame)
+            self.assertEqual(frame.shape, (120, 160, 3))
+            src.release()
+
+            # Pastikan stop() sebelum run() selesai bersih tanpa hang
+            worker = CameraWorker(src)
+            worker.stop(1000)
+            self.assertTrue(worker._stop_event.is_set())
+
 
 class TestMainWindowGUI(unittest.TestCase):
     def setUp(self) -> None:
-        self.cfg_path = ROOT_DIR / "config.json"
-        self.db_path = ROOT_DIR / "data" / "inspection_logs.db"
-        self.cfg_existed = self.cfg_path.exists()
-        self.db_existed = self.db_path.exists()
+        self.tmp_dir = tempfile.TemporaryDirectory()
+        self.base_dir = Path(self.tmp_dir.name)
 
         # Hindari blokir open webcam fisik selama unit test headless
         self.cam_open_patch = patch.object(
             USBCameraSource, "open", return_value=(False, "Simulasi Test Tanpa Kamera")
         )
         self.cam_open_patch.start()
-        self.win = VisionMainWindow()
+        self.win = VisionMainWindow(base_dir=self.base_dir)
 
     def tearDown(self) -> None:
         self.win.close()
         _QAPP.processEvents()
         self.cam_open_patch.stop()
-        if not self.cfg_existed and self.cfg_path.exists():
-            self.cfg_path.unlink(missing_ok=True)
-        if not self.db_existed and self.db_path.exists():
-            self.db_path.unlink(missing_ok=True)
+        self.tmp_dir.cleanup()
 
     def test_no_double_escaped_newlines_in_ui(self) -> None:
         for lbl in self.win.findChildren(QLabel):
@@ -454,6 +593,75 @@ class TestMainWindowGUI(unittest.TestCase):
         _QAPP.processEvents()
         self.assertEqual(self.win.cfg.camera_backend, "usb")
         self.assertEqual(self.win.cfg.camera_index, 1)
+
+    def test_video_canvas_clear_frame_restores_placeholder(self) -> None:
+        canvas = VideoCanvasWidget()
+        canvas.resize(640, 480)
+        canvas.update_frame(np.full((480, 640, 3), 100, dtype=np.uint8))
+        self.assertIsNotNone(canvas._qimage)
+        canvas.clear_frame("Kamera terputus")
+        self.assertIsNone(canvas._qimage)
+        self.assertEqual(canvas._placeholder_text, "Kamera terputus")
+        canvas.repaint()
+
+    def test_stale_continuous_job_ignored_after_switching_to_trigger_mode(self) -> None:
+        frame = np.full((120, 160, 3), 40, dtype=np.uint8)
+        cv2.rectangle(frame, (30, 30), (90, 90), (220, 220, 220), -1)
+        self.win.template_manager.save_template("PartX", frame, (30, 30, 60, 60), 0.80)
+        self.win._refresh_template_list(select_name="PartX")
+
+        # Mulai di Trigger Mode (index 0), lalu kirim hasil lama yang berasal dari epoch/mode Continuous
+        self.win.cmb_op_mode.setCurrentIndex(0)
+        self.win._set_running(True)
+        stale_res = MatchResult(
+            True,
+            "OK",
+            "PartX",
+            METHOD_TEMPLATE_FIXED,
+            0.99,
+            0.80,
+            (30, 30, 60, 60),
+            None,
+            4.0,
+            0.0,
+            0,
+            job_epoch=max(0, self.win._inspection_epoch - 1),
+        )
+        self.win._on_inspection_finished(stale_res, frame, is_trigger_mode=False)
+        self.assertFalse(self.win.gpio._ok_state)
+        self.assertFalse(self.win.gpio._ng_state)
+
+    def test_trigger_reentrancy_blocked_while_in_flight(self) -> None:
+        frame = np.full((120, 160, 3), 40, dtype=np.uint8)
+        cv2.rectangle(frame, (20, 20), (80, 80), (240, 240, 240), -1)
+        self.win.template_manager.save_template("PartT", frame, (20, 20, 60, 60), 0.80)
+        self.win._refresh_template_list(select_name="PartT")
+        self.win.spin_trigger_delay.setValue(0)
+        self.win._set_running(True)
+
+        with self.win.camera_worker._frame_lock:
+            self.win.camera_worker._latest_frame = frame.copy()
+
+        with patch.object(self.win.inspection_worker, "submit_job", return_value=True) as mock_sub:
+            self.win._on_trigger_signal()
+            self.assertTrue(self.win._trigger_in_flight)
+            self.win._on_trigger_signal()
+            mock_sub.assert_called_once()
+
+    def test_deleting_last_template_stops_running_inspection(self) -> None:
+        frame = np.full((120, 160, 3), 40, dtype=np.uint8)
+        cv2.rectangle(frame, (20, 20), (80, 80), (240, 240, 240), -1)
+        self.win.template_manager.save_template("LastPart", frame, (20, 20, 60, 60), 0.80)
+        self.win._refresh_template_list(select_name="LastPart")
+        self.win._set_running(True)
+        self.assertTrue(self.win._is_running)
+        self.assertFalse(self.win.btn_test_gpio.isEnabled())
+
+        with patch("main.QMessageBox.question", return_value=QMessageBox.Yes):
+            self.win._on_delete_template()
+
+        self.assertFalse(self.win._is_running)
+        self.assertTrue(self.win.btn_test_gpio.isEnabled())
 
 
 if __name__ == "__main__":

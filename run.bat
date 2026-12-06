@@ -14,12 +14,24 @@ if not exist "venv\Scripts\python.exe" (
         pause
         exit /b 1
     )
+)
+
+call venv\Scripts\activate.bat
+python -c "import PySide6, cv2, numpy" >nul 2>&1
+if errorlevel 1 (
     echo [INFO] Menginstal dependensi dari requirements-windows.txt...
-    call venv\Scripts\activate.bat
     python -m pip install --upgrade pip
+    if errorlevel 1 (
+        echo [ERROR] Gagal memperbarui pip.
+        pause
+        exit /b 1
+    )
     pip install -r requirements-windows.txt
-) else (
-    call venv\Scripts\activate.bat
+    if errorlevel 1 (
+        echo [ERROR] Gagal menginstal dependensi Python dari requirements-windows.txt.
+        pause
+        exit /b 1
+    )
 )
 
 echo [INFO] Menjalankan PiVision (main.py)...

@@ -16,6 +16,7 @@ import queue
 import re
 import shutil
 import sqlite3
+import threading
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path, PurePosixPath
@@ -80,8 +81,13 @@ class DataLoggerWorker(QThread):
         self.exports_dir.mkdir(parents=True, exist_ok=True)
 
         self._queue: "queue.Queue[Optional[LogWriteJob]]" = queue.Queue()
+        self._stop_event = threading.Event()
         self._running = False
         self._init_database()
+
+    def start(self, priority=QThread.InheritPriority) -> None:
+        self._stop_event.clear()
+        super().start(priority)
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path, timeout=10.0)
@@ -153,6 +159,17 @@ class DataLoggerWorker(QThread):
         return safe.strip("_") or "unknown"
 
     @staticmethod
+    def _to_ascii_overlay(text: str) -> str:
+        """Menormalkan string untuk cv2.putText agar karakter non-ASCII tidak menjadi '?'."""
+        normalized = (
+            str(text)
+            .replace("°", " deg")
+            .replace("–", "-")
+            .replace("—", "-")
+        )
+        return normalized.encode("ascii", errors="replace").decode("ascii")
+
+    @staticmethod
     def _draw_ng_overlay(
         frame_bgr: np.ndarray,
         result: MatchResult,
@@ -176,11 +193,11 @@ class DataLoggerWorker(QThread):
         cv2.addWeighted(overlay, 0.78, annotated, 0.22, 0, annotated)
         cv2.line(annotated, (0, banner_h), (w, banner_h), (48, 59, 239), 2)
 
-        line1 = (
+        line1 = DataLoggerWorker._to_ascii_overlay(
             f"STATUS: NG / FAIL  |  TEMPLATE: {result.template_name}  |  "
             f"SKOR: {result.score * 100:.1f}% (MIN {result.threshold * 100:.1f}%)"
         )
-        line2 = (
+        line2 = DataLoggerWorker._to_ascii_overlay(
             f"WAKTU: {timestamp_str}  |  SUDUT: {result.angle_deg:.1f} deg  |  "
             f"METODE: {result.method}"
         )
@@ -240,16 +257,21 @@ class DataLoggerWorker(QThread):
         return full_path.relative_to(self.base_dir).as_posix()
 
     def run(self) -> None:
-        self._running = True
-        if self.retention_days > 0:
+        if self._stop_event.is_set() and self._queue.empty():
+            return
+        self._running = not self._stop_event.is_set()
+        if not self._stop_event.is_set() and self.retention_days > 0:
             removed = self.cleanup_old_ng_captures(self.retention_days)
             if removed > 0:
                 self.cleanup_completed.emit(removed)
 
-        conn = self._connect()
-        conn.execute("PRAGMA journal_mode=WAL;")
+        conn: Optional[sqlite3.Connection] = None
         try:
-            while self._running or not self._queue.empty():
+            conn = self._connect()
+            conn.execute("PRAGMA journal_mode=WAL;")
+            while (
+                self._running and not self._stop_event.is_set()
+            ) or not self._queue.empty():
                 try:
                     job = self._queue.get(timeout=0.15)
                 except queue.Empty:
@@ -296,10 +318,15 @@ class DataLoggerWorker(QThread):
                     self.log_saved.emit(entry)
                 except Exception as exc:
                     self.logger_error.emit(f"Gagal menyimpan log/foto NG: {exc}")
+        except sqlite3.Error as exc:
+            self.logger_error.emit(f"Gagal membuka koneksi database SQLite: {exc}")
         finally:
-            conn.close()
+            self._running = False
+            if conn is not None:
+                conn.close()
 
     def stop(self) -> None:
+        self._stop_event.set()
         self._running = False
         self._queue.put(None)
         self.wait(4000)

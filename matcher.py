@@ -25,6 +25,7 @@ from PySide6.QtCore import QThread, Signal
 METHOD_TEMPLATE_FIXED = "Template Matching (0° Tetap)"
 METHOD_MULTI_ANGLE = "Multi-Angle Template Matching (0°–360°)"
 METHOD_AKAZE_AFFINE = "Feature Matching (AKAZE + Affine 2D)"
+MIN_TEXTURE_STD = 2.0
 AVAILABLE_METHODS = [
     METHOD_TEMPLATE_FIXED,
     METHOD_MULTI_ANGLE,
@@ -68,6 +69,7 @@ class MatchResult:
     elapsed_ms: float
     angle_deg: float = 0.0  # Sudut rotasi terdeteksi dalam rentang 0.0 - 359.9 derajat
     keypoints_matched: int = 0
+    job_epoch: int = 0
 
 
 @dataclass
@@ -331,7 +333,14 @@ class TemplateMatcherEngine:
 
         fh, fw = gray_frame.shape[:2]
         th, tw = gray_tpl.shape[:2]
-        if th > fh or tw > fw or th < 4 or tw < 4:
+        if (
+            th > fh
+            or tw > fw
+            or th < 4
+            or tw < 4
+            or float(np.std(gray_tpl)) < MIN_TEXTURE_STD
+            or float(np.std(gray_frame)) < MIN_TEXTURE_STD
+        ):
             return MatchResult(
                 matched=False,
                 status="NG",
@@ -346,6 +355,7 @@ class TemplateMatcherEngine:
             )
 
         res = cv2.matchTemplate(gray_frame, gray_tpl, cv2.TM_CCOEFF_NORMED)
+        res = np.nan_to_num(res, nan=0.0, posinf=0.0, neginf=0.0)
         _, max_val, _, max_loc = cv2.minMaxLoc(res)
         score = float(np.clip(max_val, 0.0, 1.0))
         x, y = int(max_loc[0]), int(max_loc[1])
@@ -375,7 +385,14 @@ class TemplateMatcherEngine:
 
         fh, fw = gray_frame.shape[:2]
         th, tw = gray_tpl.shape[:2]
-        if th > fh or tw > fw or th < 16 or tw < 16:
+        if (
+            th > fh
+            or tw > fw
+            or th < 16
+            or tw < 16
+            or float(np.std(gray_tpl)) < MIN_TEXTURE_STD
+            or float(np.std(gray_frame)) < MIN_TEXTURE_STD
+        ):
             return MatchResult(
                 matched=False,
                 status="NG",
@@ -507,6 +524,8 @@ class TemplateMatcherEngine:
             or des_frm is None
             or len(kp_tpl) < 6
             or len(kp_frm) < 6
+            or len(des_tpl) < 6
+            or len(des_frm) < 6
         ):
             return MatchResult(
                 matched=False,
@@ -669,6 +688,7 @@ class InspectionJob:
     templates: List[TemplateEntry]
     method: str
     is_trigger_mode: bool
+    job_epoch: int = 0
 
 
 class InspectionWorker(QThread):
@@ -690,7 +710,12 @@ class InspectionWorker(QThread):
         )
         self._queue: "queue.Queue[Optional[InspectionJob]]" = queue.Queue(maxsize=4)
         self._submit_lock = threading.Lock()
+        self._stop_event = threading.Event()
         self._running = False
+
+    def start(self, priority=QThread.InheritPriority) -> None:
+        self._stop_event.clear()
+        super().start(priority)
 
     def set_angle_steps(self, coarse_step_deg: int, fine_step_deg: int) -> None:
         self.engine.set_angle_steps(coarse_step_deg, fine_step_deg)
@@ -742,8 +767,13 @@ class InspectionWorker(QThread):
         self.engine.clear_cache(template_name)
 
     def run(self) -> None:
-        self._running = True
-        while self._running:
+        with self._submit_lock:
+            if self._stop_event.is_set():
+                self._running = False
+                return
+            self._running = True
+
+        while self._running and not self._stop_event.is_set():
             try:
                 job = self._queue.get(timeout=0.1)
             except queue.Empty:
@@ -761,10 +791,12 @@ class InspectionWorker(QThread):
                     job.frame_bgr, job.templates, job.method
                 )
 
+            result.job_epoch = job.job_epoch
             self.inspection_finished.emit(result, job.frame_bgr, job.is_trigger_mode)
 
     def stop(self) -> None:
         with self._submit_lock:
+            self._stop_event.set()
             self._running = False
             while self._queue.full():
                 try:
